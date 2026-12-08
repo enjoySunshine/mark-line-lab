@@ -62,6 +62,8 @@ const enum State {
 
     // Processing instructions
     InProcessingInstruction, // ?
+    // Processing-instruction target recognized in HTML mode
+    InHtmlProcessingInstruction,
 
     // Comments & CDATA
     BeforeComment,
@@ -179,6 +181,22 @@ const specialStartSequences = new Map<number, Uint8Array>([
 ]);
 
 /**
+ * Processing-instruction target recognized in HTML mode.
+ *
+ * HTML normally turns `<?...>` into a bogus comment. A `<?score ...?>` header
+ * is instead collected into a processing instruction, terminated by `?>` so
+ * data containing `>` (e.g. `a>b`) stays inside the instruction. The target
+ * name is matched case-sensitively, one byte at a time.
+ */
+const HtmlProcessingInstructionTarget = new Uint8Array([
+    0x73, // `s`
+    0x63, // `c`
+    0x6f, // `o`
+    0x72, // `r`
+    0x65, // `e`
+]);
+
+/**
  * Tokenizer implementation used by `Parser`.
  */
 export default class Tokenizer {
@@ -196,6 +214,12 @@ export default class Tokenizer {
     private baseState = State.Text;
     /** For special parsing behavior inside of script and style tags. */
     private isSpecial = false;
+    /**
+     * Set while an HTML-mode `score` processing instruction is being read, so
+     * an unclosed one is dropped at EOF instead of being replayed as text.
+     * XML processing instructions keep their legacy trailing behavior.
+     */
+    private htmlProcessingInstruction = false;
     /** The offset of the current buffer. */
     private offset = 0;
 
@@ -532,7 +556,10 @@ export default class Tokenizer {
                 this.sequenceIndex = 0;
                 this.sectionStart = this.index + 1;
             } else {
-                this.state = State.InSpecialComment;
+                // Try to recognize a `score` processing-instruction target.
+                this.state = State.InHtmlProcessingInstruction;
+                this.currentSequence = HtmlProcessingInstructionTarget;
+                this.sequenceIndex = 0;
                 this.sectionStart = this.index;
             }
         } else if (this.isTagStartChar(c)) {
@@ -806,6 +833,7 @@ export default class Tokenizer {
         } else if (c === CharCodes.Gt && this.sequenceIndex === 1) {
             this.cbs.onprocessinginstruction(this.sectionStart, this.index - 1);
             this.sequenceIndex = 0;
+            this.htmlProcessingInstruction = false;
             this.state = State.Text;
             this.sectionStart = this.index + 1;
         } else {
@@ -814,6 +842,46 @@ export default class Tokenizer {
                 this.fastForwardTo(CharCodes.Questionmark),
             );
         }
+    }
+    /**
+     * Recognize a `<?score` processing-instruction header in HTML mode.
+     *
+     * While the bytes following `<?` spell the target `score`, the header is
+     * matched. The instruction only starts once the target is followed by
+     * whitespace or the closing `?>`; any other boundary (including a bare
+     * `>`) means this is not a score instruction, and the construct is handed
+     * back to bogus-comment parsing. `<?note ...?>` therefore remains a
+     * comment, while `<?score a>b?>` keeps the `>` inside the instruction.
+     * @param c Current character code point.
+     */
+    private stateInHtmlProcessingInstruction(c: number): void {
+        if (this.sequenceIndex < HtmlProcessingInstructionTarget.length) {
+            if (c === HtmlProcessingInstructionTarget[this.sequenceIndex]) {
+                this.sequenceIndex++;
+                return;
+            }
+        } else if (isWhitespace(c) || c === CharCodes.Questionmark) {
+            // Full target match on a valid boundary — this is a PI.
+            this.currentSequence = Sequences.Empty;
+            this.state = State.InProcessingInstruction;
+            this.sequenceIndex = c === CharCodes.Questionmark ? 1 : 0;
+            this.htmlProcessingInstruction = true;
+            /*
+             * Mirror the XML PI convention: the slice starts at the target
+             * name's first character (`score`), and the parser re-adds the
+             * `?` prefix. From a whitespace boundary that is 5 bytes back;
+             * from `?>`, 6 back minus the `?` already consumed.
+             */
+            this.sectionStart = this.index - 5 - this.sequenceIndex;
+            this.stateInProcessingInstruction(c);
+            return;
+        }
+
+        // Not a `score` PI — parse it as an HTML bogus comment instead.
+        this.currentSequence = Sequences.Empty;
+        this.sequenceIndex = 0;
+        this.state = State.InSpecialComment;
+        this.stateInSpecialComment(c); // Reconsume the current character.
     }
     private stateBeforeComment(c: number): void {
         if (c === CharCodes.Dash) {
@@ -1019,6 +1087,10 @@ export default class Tokenizer {
                     this.stateInProcessingInstruction(c);
                     break;
                 }
+                case State.InHtmlProcessingInstruction: {
+                    this.stateInHtmlProcessingInstruction(c);
+                    break;
+                }
                 case State.InEntity: {
                     this.stateInEntity();
                     break;
@@ -1092,7 +1164,8 @@ export default class Tokenizer {
             case State.BeforeDeclaration:
             case State.InSpecialComment:
             case State.BeforeComment:
-            case State.CDATASequence: {
+            case State.CDATASequence:
+            case State.InHtmlProcessingInstruction: {
                 this.cbs.oncomment(this.sectionStart, endIndex, 0);
                 return true;
             }
@@ -1124,6 +1197,18 @@ export default class Tokenizer {
 
         // If there is no remaining data, we are done.
         if (this.sectionStart >= endIndex) {
+            return;
+        }
+
+        /*
+         * An unclosed HTML-mode score processing instruction is dropped
+         * without events; an XML processing instruction keeps its legacy
+         * behavior of replaying its contents as text.
+         */
+        if (
+            this.state === State.InProcessingInstruction &&
+            this.htmlProcessingInstruction
+        ) {
             return;
         }
 
@@ -1181,6 +1266,7 @@ export default class Tokenizer {
         this.index = 0;
         this.baseState = State.Text;
         this.isSpecial = false;
+        this.htmlProcessingInstruction = false;
         this.currentSequence = Sequences.Empty;
         this.sequenceIndex = 0;
         this.running = true;

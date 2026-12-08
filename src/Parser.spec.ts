@@ -34,6 +34,56 @@ function tagEvents(html: string): string[] {
     return events;
 }
 
+/**
+ * Render the parser event stream in the compact form used by the `mark_line`
+ * proof. When `step` is greater than zero, the data is fed one chunk at a
+ * time to verify incremental parsing produces the same line.
+ * @param data Document to parse.
+ * @param step Number of characters per write, or 0 for a single `end` call.
+ * @returns The compact, space-joined event representation.
+ */
+function markLineEvents(data: string, step = 0): string {
+    const out: string[] = [];
+    let text = "";
+    const flush = () => {
+        if (!text) return;
+        out.push(`T:${JSON.stringify(text)}`);
+        text = "";
+    };
+    const parser = new Parser({
+        onclosetag(name, implied) {
+            flush();
+            out.push(`C:${name}${implied ? "*" : ""}`);
+        },
+        onopentagname(name) {
+            flush();
+            out.push(`O:${name}`);
+        },
+        ontext(value) {
+            text += value;
+        },
+        oncomment(value) {
+            flush();
+            out.push(`M:${JSON.stringify(value)}`);
+        },
+        onprocessinginstruction(name, value) {
+            flush();
+            out.push(`P:${name}=${JSON.stringify(value)}`);
+        },
+    });
+
+    if (step === 0) {
+        parser.end(data);
+    } else {
+        for (let index = 0; index < data.length; index += step) {
+            parser.write(data.slice(index, index + step));
+        }
+        parser.end();
+    }
+    flush();
+    return out.join(" ");
+}
+
 describe("API", () => {
     it("should preserve prototype-named attributes", () => {
         const onopentag = vi.fn<Handler["onopentag"]>();
@@ -472,5 +522,45 @@ describe("API", () => {
             { Tokenizer: CustomTokenizer },
         );
         p.end();
+    });
+});
+
+describe("score processing instructions", () => {
+    const lines: [string, string, string][] = [
+        ["score", "<?score 12.50?>", 'P:?score="?score 12.50"'],
+        ["body", "<?score a>b?>", 'P:?score="?score a>b"'],
+        ["note", "<?note a>b?>", 'M:"?note a" T:"b?>"'],
+        ["com", "<!--a>b-->", 'M:"a>b"'],
+        ["para", "<p>a&amp;b</p>", 'O:p T:"a&b" C:p'],
+        [
+            "mix",
+            "<?score a>b?><p>a&amp;b</p><?note a>b?>",
+            'P:?score="?score a>b" O:p T:"a&b" C:p M:"?note a" T:"b?>"',
+        ],
+        ["br", "<br>", "O:br C:br*"],
+    ];
+
+    it.each(lines)(
+        "prints the expected line for %s, identically one byte and three bytes at a time",
+        (_name, data, expected) => {
+            const line = markLineEvents(data);
+            expect(line).toBe(expected);
+            expect(markLineEvents(data, 1)).toBe(line);
+            expect(markLineEvents(data, 3)).toBe(line);
+        },
+    );
+
+    it("keeps the full 12.50 value, including the trailing zero", () => {
+        expect(markLineEvents("<?score 12.50?>")).toContain("12.50");
+        expect(markLineEvents("<?score 12.50?>")).not.toContain('"12.5"');
+    });
+
+    it("keeps a > inside the score instruction but inside note text", () => {
+        expect(markLineEvents("<?score a>b?>")).toBe('P:?score="?score a>b"');
+        expect(markLineEvents("<?note a>b?>")).toBe('M:"?note a" T:"b?>"');
+    });
+
+    it("does not treat other <? targets as instructions", () => {
+        expect(markLineEvents("<?foo><!foo>")).toBe('M:"?foo" M:"foo"');
     });
 });

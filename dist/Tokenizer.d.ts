@@ -48,6 +48,12 @@ export default class Tokenizer {
     private baseState;
     /** For special parsing behavior inside of script and style tags. */
     private isSpecial;
+    /**
+     * Set while an HTML-mode `score` processing instruction is being read, so
+     * an unclosed one is dropped at EOF instead of being replayed as text.
+     * XML processing instructions keep their legacy trailing behavior.
+     */
+    private htmlProcessingInstruction;
     /** The offset of the current buffer. */
     private offset;
     private readonly xmlMode;
@@ -169,6 +175,18 @@ export default class Tokenizer {
      * @param c Current character code point.
      */
     private stateInProcessingInstruction;
+    /**
+     * Recognize a `<?score` processing-instruction header in HTML mode.
+     *
+     * While the bytes following `<?` spell the target `score`, the header is
+     * matched. The instruction only starts once the target is followed by
+     * whitespace or the closing `?>`; any other boundary (including a bare
+     * `>`) means this is not a score instruction, and the construct is handed
+     * back to bogus-comment parsing. `<?note ...?>` therefore remains a
+     * comment, while `<?score a>b?>` keeps the `>` inside the instruction.
+     * @param c Current character code point.
+     */
+    private stateInHtmlProcessingInstruction;
     private stateBeforeComment;
     private stateInSpecialComment;
     private startEntity;

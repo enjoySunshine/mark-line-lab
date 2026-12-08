@@ -34,6 +34,30 @@ function tokenize(
     return log;
 }
 
+/**
+ * Merge adjacent `ontext` events split across separate writes. The parser
+ * treats consecutive text callbacks as one text node, so chunked tokenizer
+ * output can be compared against the single-write result this way.
+ * @param events Raw tokenizer callback log.
+ * @returns The log with adjacent text spans joined.
+ */
+function coalesceText(events: unknown[][]): unknown[][] {
+    const result: unknown[][] = [];
+    for (const event of events) {
+        const last = result[result.length - 1];
+        if (
+            event[0] === "ontext" &&
+            last[0] === "ontext" &&
+            last[2] === event[1]
+        ) {
+            last[2] = event[2];
+        } else {
+            result.push([...event]);
+        }
+    }
+    return result;
+}
+
 describe("Tokenizer", () => {
     describe("should ignore self-closing slash in text-only HTML tags", () => {
         it("for self-closing script tag", () => {
@@ -297,6 +321,78 @@ describe("Tokenizer", () => {
         expect(
             tokenize("<?target data > injected ?>", { xmlMode: true }),
         ).toMatchSnapshot();
+    });
+
+    describe("should recognize score processing instructions in HTML", () => {
+        it("collecting the full data, including a decimal value", () => {
+            expect(tokenize("<?score 12.50?>")).toEqual([
+                ["onprocessinginstruction", 2, 13],
+                ["onend"],
+            ]);
+        });
+
+        it("keeping a > inside the instruction data", () => {
+            expect(tokenize("<?score a>b?>")).toEqual([
+                ["onprocessinginstruction", 2, 11],
+                ["onend"],
+            ]);
+        });
+
+        it("with no data", () => {
+            expect(tokenize("<?score?>")).toEqual([
+                ["onprocessinginstruction", 1, 7],
+                ["onend"],
+            ]);
+        });
+
+        it.each([
+            ["<?note a>b?>"],
+            ["<?foo>"],
+            ["<?scorex 1?>"],
+            ["<?scoreX?>"],
+            ["<?SCORE 1?>"],
+        ])("treating other targets as bogus comments: %s", (input) => {
+            expect(
+                tokenize(input).some(([event]) => event === "oncomment"),
+            ).toBe(true);
+            expect(
+                tokenize(input).some(
+                    ([event]) => event === "onprocessinginstruction",
+                ),
+            ).toBe(false);
+        });
+
+        it("ignoring an unclosed instruction at EOF", () => {
+            expect(tokenize("<?score 12.50")).toEqual([["onend"]]);
+            expect(tokenize("<?score")).toEqual([
+                ["oncomment", 1, 7, 0],
+                ["onend"],
+            ]);
+        });
+
+        it("leaving the XML unclosed-PI EOF behavior untouched", () => {
+            expect(tokenize("<?target data", { xmlMode: true })).toEqual([
+                ["ontext", 2, 13],
+                ["onend"],
+            ]);
+        });
+
+        it("producing identical events across chunk boundaries", () => {
+            const input = "<?score a>b?><?note a>b?>";
+            const whole = coalesceText(tokenize(input));
+
+            for (let split = 1; split < input.length; split++) {
+                expect(
+                    coalesceText(
+                        tokenize((tokenizer) => {
+                            tokenizer.write(input.slice(0, split));
+                            tokenizer.write(input.slice(split));
+                            tokenizer.end();
+                        }),
+                    ),
+                ).toEqual(whole);
+            }
+        });
     });
 
     it("should not lose data when pausing", () => {
